@@ -15,6 +15,7 @@
 #include "sd_card.h"
 
 #include "poom_nfc_iso14443_4.h"
+#include "poom_nfc_magic.h"
 #include "rfal_nfc.h"
 #include "rfal_nfca.h"
 #include "rfal_rf.h"
@@ -1382,6 +1383,218 @@ static bool poom_mifare_crypto_write_block_(uint8_t block,
         return false;
     }
 
+    return true;
+}
+
+/* ============================================================================
+ * Gen1a "magic" card support (unauthenticated backdoor read/write).
+ *
+ * A gen1a MIFARE Classic clone answers a non-standard backdoor sequence that
+ * drops Crypto1 entirely: a 7-bit 0x40 frame then an 8-bit 0x43 frame, each
+ * answered by a 4-bit ACK (0x0A). After that, plain READ (0x30) / WRITE (0xA0)
+ * commands address every block, UID block 0 included.
+ *
+ * The on-air framing is identical to the Crypto1 path above but with the cipher
+ * removed, so these reuse the same proven bit/parity/CRC/transceive helpers
+ * with the keystream fixed at zero.
+ * ========================================================================== */
+
+/* Build an unencrypted request frame: 9 bits per byte (8 data LSB-first + one
+ * odd-parity bit), with a trailing CRC-A, exactly like the Crypto1 builder but
+ * with no keystream applied. */
+static bool poom_mifare_build_plain_tx_bits_(const uint8_t* plain,
+                                             size_t plain_len,
+                                             uint8_t* out_bits,
+                                             uint16_t out_bits_buf_len,
+                                             uint16_t* out_bits_len)
+{
+    uint8_t frame[32];
+    uint8_t crc[2];
+    size_t frame_len;
+    uint16_t bit_pos = 0U;
+
+    if(out_bits_len != NULL)
+    {
+        *out_bits_len = 0U;
+    }
+    if(plain == NULL || plain_len == 0U || out_bits == NULL ||
+       out_bits_len == NULL || plain_len > (sizeof(frame) - 2U))
+    {
+        return false;
+    }
+
+    memcpy(frame, plain, plain_len);
+    poom_mifare_crc_a_calc_(plain, plain_len, crc);
+    frame[plain_len]     = crc[0];
+    frame[plain_len + 1] = crc[1];
+    frame_len = plain_len + 2U;
+
+    if((uint16_t)rfalConvBitsToBytes(
+           (uint16_t)(frame_len * POOM_MIFARE_AUTH_BITS_PER_BYTE)) >
+       out_bits_buf_len)
+    {
+        return false;
+    }
+
+    memset(out_bits, 0, out_bits_buf_len);
+    for(size_t i = 0U; i < frame_len; i++)
+    {
+        const uint8_t byte = frame[i];
+        for(uint8_t b = 0U; b < 8U; b++)
+        {
+            poom_bits_set(out_bits, bit_pos++, (uint8_t)((byte >> b) & 0x01U));
+        }
+        poom_bits_set(out_bits, bit_pos++, poom_mifare_oddparity_bit8_(byte));
+    }
+
+    *out_bits_len = bit_pos;
+    return true;
+}
+
+/* Parse an unencrypted response: 9 bits per byte, parity bits dropped. */
+static bool poom_mifare_parse_plain_rx_bits_(const uint8_t* in_bits,
+                                             uint16_t in_bits_len,
+                                             uint8_t* out,
+                                             size_t out_cap,
+                                             size_t* out_len)
+{
+    const uint16_t symbols =
+        (uint16_t)(in_bits_len / POOM_MIFARE_AUTH_BITS_PER_BYTE);
+    uint16_t bit_pos = 0U;
+
+    if(out_len != NULL)
+    {
+        *out_len = 0U;
+    }
+    if(in_bits == NULL || out == NULL || out_len == NULL || symbols == 0U ||
+       symbols > out_cap)
+    {
+        return false;
+    }
+
+    for(uint16_t i = 0U; i < symbols; i++)
+    {
+        uint8_t value = 0U;
+        for(uint8_t b = 0U; b < 8U; b++)
+        {
+            value |= (uint8_t)(poom_bits_get(in_bits, bit_pos++) << b);
+        }
+        bit_pos++; /* skip parity bit */
+        out[i] = value;
+    }
+    *out_len = symbols;
+    return true;
+}
+
+bool poom_nfc_magic_gen1a_unlock(void)
+{
+    uint8_t tx;
+    uint8_t rx_bits[POOM_MIFARE_TXRX_BITS_BUF_MAX];
+    uint16_t rx_len = 0U;
+    ReturnCode rc;
+
+    /* Frame 1: bare 7-bit 0x40 (no parity, no CRC) -> 4-bit ACK. */
+    tx = 0x40U;
+    rc = poom_mifare_transceive_step2_bits_with_manual_parity(
+        &tx, 7U, rx_bits, sizeof(rx_bits), &rx_len);
+    if(!poom_mifare_is_expected_raw_rx_rc_(rc) || rx_len < 4U ||
+       ((rx_bits[0] & 0x0FU) != 0x0AU))
+    {
+        return false;
+    }
+
+    /* Frame 2: bare 8-bit 0x43 (no parity, no CRC) -> 4-bit ACK. */
+    tx = 0x43U;
+    rc = poom_mifare_transceive_step2_bits_with_manual_parity(
+        &tx, 8U, rx_bits, sizeof(rx_bits), &rx_len);
+    if(!poom_mifare_is_expected_raw_rx_rc_(rc) || rx_len < 4U ||
+       ((rx_bits[0] & 0x0FU) != 0x0AU))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool poom_nfc_magic_gen1a_read_block(uint8_t block, uint8_t out_data[16])
+{
+    uint8_t cmd[2] = {(uint8_t)POOM_MIFARE_CMD_READ, block};
+    uint8_t tx_bits[POOM_MIFARE_TXRX_BITS_BUF_MAX];
+    uint8_t rx_bits[POOM_MIFARE_TXRX_BITS_BUF_MAX];
+    uint8_t plain[18];
+    uint16_t tx_len = 0U;
+    uint16_t rx_len = 0U;
+    size_t plain_len = 0U;
+    ReturnCode rc;
+
+    if(out_data == NULL)
+    {
+        return false;
+    }
+    if(!poom_mifare_build_plain_tx_bits_(cmd, sizeof(cmd), tx_bits,
+                                         sizeof(tx_bits), &tx_len))
+    {
+        return false;
+    }
+    rc = poom_mifare_transceive_step2_bits_with_manual_parity(
+        tx_bits, tx_len, rx_bits, sizeof(rx_bits), &rx_len);
+    if(!poom_mifare_is_expected_raw_rx_rc_(rc))
+    {
+        return false;
+    }
+    if(!poom_mifare_parse_plain_rx_bits_(rx_bits, rx_len, plain, sizeof(plain),
+                                         &plain_len))
+    {
+        return false;
+    }
+    if(plain_len < 18U || !poom_mifare_crc_a_check_(plain, 18U))
+    {
+        return false;
+    }
+    memcpy(out_data, plain, 16U);
+    return true;
+}
+
+bool poom_nfc_magic_gen1a_write_block(uint8_t block, const uint8_t data[16])
+{
+    uint8_t cmd[2] = {(uint8_t)POOM_MIFARE_CMD_WRITE, block};
+    uint8_t tx_bits[POOM_MIFARE_TXRX_BITS_BUF_MAX];
+    uint8_t rx_bits[POOM_MIFARE_TXRX_BITS_BUF_MAX];
+    uint16_t tx_len = 0U;
+    uint16_t rx_len = 0U;
+    ReturnCode rc;
+
+    if(data == NULL)
+    {
+        return false;
+    }
+
+    /* Step 1: WRITE + block address -> 4-bit ACK. */
+    if(!poom_mifare_build_plain_tx_bits_(cmd, sizeof(cmd), tx_bits,
+                                         sizeof(tx_bits), &tx_len))
+    {
+        return false;
+    }
+    rc = poom_mifare_transceive_step2_bits_with_manual_parity(
+        tx_bits, tx_len, rx_bits, sizeof(rx_bits), &rx_len);
+    if(!poom_mifare_is_expected_raw_rx_rc_(rc) || rx_len < 4U ||
+       ((rx_bits[0] & 0x0FU) != 0x0AU))
+    {
+        return false;
+    }
+
+    /* Step 2: 16 data bytes (+CRC) -> 4-bit ACK. */
+    if(!poom_mifare_build_plain_tx_bits_(data, 16U, tx_bits, sizeof(tx_bits),
+                                         &tx_len))
+    {
+        return false;
+    }
+    rc = poom_mifare_transceive_step2_bits_with_manual_parity(
+        tx_bits, tx_len, rx_bits, sizeof(rx_bits), &rx_len);
+    if(!poom_mifare_is_expected_raw_rx_rc_(rc) || rx_len < 4U ||
+       ((rx_bits[0] & 0x0FU) != 0x0AU))
+    {
+        return false;
+    }
     return true;
 }
 
