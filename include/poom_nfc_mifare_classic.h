@@ -133,6 +133,15 @@ bool poom_mifare_classic_try_default_keys(uint8_t block,
 uint8_t poom_mifare_classic_get_sector_count(void);
 
 /**
+ * @brief Number of addressable blocks for the bound card (last index + 1).
+ *
+ * Use this for read/clone loops; `poom_mifare_classic_get_max_block()` returns
+ * the last block *index*, so looping `b < get_max_block()` skips the final
+ * block. Returns 0 when no card is bound.
+ */
+uint16_t poom_mifare_classic_get_block_count(void);
+
+/**
  * @brief Get a cached (discovered) sector key.
  *
  * Keys are cached after a successful auth or after a discovery scan.

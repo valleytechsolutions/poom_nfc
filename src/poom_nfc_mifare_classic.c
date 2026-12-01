@@ -1492,6 +1492,21 @@ bool poom_nfc_magic_gen1a_unlock(void)
     uint8_t rx_bits[POOM_MIFARE_TXRX_BITS_BUF_MAX];
     uint16_t rx_len = 0U;
     ReturnCode rc;
+    rfalNfcaSensRes sens_res;
+
+    /* The backdoor is entered from a clean field with the card in HALT, so set
+     * that up here rather than assuming the caller left the field on (a prior
+     * scan/capture_probe turns the field off on the way out). Reset the field,
+     * wake the card (WUPA) and put it to sleep (HLTA) before the 0x40 frame. */
+    (void)rfalNfcaPollerInitialize();
+    rfalFieldOff();
+    rfalFieldOnAndStartGT();
+    if(rfalNfcaPollerCheckPresence(RFAL_14443A_SHORTFRAME_CMD_WUPA, &sens_res) !=
+       RFAL_ERR_NONE)
+    {
+        return false;
+    }
+    (void)rfalNfcaPollerSleep(); /* HLTA */
 
     /* Frame 1: bare 7-bit 0x40 (no parity, no CRC) -> 4-bit ACK. */
     tx = 0x40U;
@@ -2630,6 +2645,12 @@ uint16_t poom_mifare_classic_get_max_block(void)
         return 0U;
     }
     return poom_mifare_max_block_for_type(s_mf_ctx.card_type);
+}
+
+uint16_t poom_mifare_classic_get_block_count(void)
+{
+    const uint16_t last = poom_mifare_classic_get_max_block();
+    return (last == 0U) ? 0U : (uint16_t)(last + 1U);
 }
 
 /**

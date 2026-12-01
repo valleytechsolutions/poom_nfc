@@ -119,7 +119,14 @@ void poom_nfc_core_deinit(void)
         {
             TaskHandle_t task = irq_task_h;
             irq_task_h = NULL;
+            /* The IRQ task runs platformIsr(), which drives the ST25R over I2C
+             * under i2c_lock() (shared with the OLED). Deleting it mid-transfer
+             * would strand that mutex and deadlock the display + NFC. Hold the
+             * lock across the delete so no transfer is in flight and the task
+             * cannot start a new one while we remove it. */
+            i2c_lock();
             vTaskDelete(task);
+            i2c_unlock();
         }
         else
         {
