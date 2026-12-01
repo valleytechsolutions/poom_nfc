@@ -8,6 +8,7 @@ set(srcs
          "src/poom_nfc_dump.c"
          "src/poom_nfc_iso7816.c"
          "src/poom_nfc_mifare_classic.c"
+         "src/poom_nfc_nfcv.c"
          "src/poom_nfc_reader.c"
          "src/poom_nfc_controller.c"
          "src/poom_nfc_tlv.c"
