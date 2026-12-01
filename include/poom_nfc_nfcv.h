@@ -13,6 +13,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -79,6 +80,26 @@ bool poom_nfc_nfcv_read(poom_nfc_nfcv_card_t* out,
                         poom_nfc_nfcv_cancel_cb_t cancel_cb,
                         poom_nfc_nfcv_progress_cb_t progress_cb,
                         void* user_ctx);
+
+/**
+ * @brief Write a previously read NFC-V card to a text dump on the SD card.
+ *
+ * The file is written under @p out_dir (for example "/nfc") with a name
+ * derived from the UID (for example "NfcV_0011223344556677.nfc"). The body
+ * lists UID / DSFID / AFI / geometry and each block as "Block N: ..".
+ *
+ * Intended for authorized testing and development only.
+ *
+ * @param[in] card Card to serialize (must have card->present).
+ * @param[in] out_dir Output directory on the SD root.
+ * @param[out] out_path Full relative path written (may be NULL).
+ * @param[in] out_path_len Size of out_path.
+ * @return true on success.
+ */
+bool poom_nfc_nfcv_save_dump(const poom_nfc_nfcv_card_t* card,
+                             const char* out_dir,
+                             char* out_path,
+                             size_t out_path_len);
 
 #ifdef __cplusplus
 }
